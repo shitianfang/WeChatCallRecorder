@@ -1,0 +1,33 @@
+# Build outputs & IDE files
+bin/
+obj/
+.vs/
+.vscode/
+.idea/
+.appdata/
+.nuget/
+NuGet.Config
+*.user
+*.suo
+
+# Runtime configs & logs (may contain local paths or call metadata)
+config.json
+*.log
+
+# Local downloaded ASR models (~1GB, auto-downloaded via transcriber.py --setup)
+models/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Audio recordings & temporary test files
+*.wav
+*.m4a
+*.mp3
+*.flac
+*.ogg
+selftest*
+e2e_test*
