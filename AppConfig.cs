@@ -13,15 +13,19 @@ public sealed class AppConfig
     public bool UseProcessLoopback { get; set; } = true;
     public bool ConvertToM4a { get; set; } = true;
     public bool KeepWavAfterConvert { get; set; } = false;
-    public int StartDebounceMs { get; set; } = 1500;
+    public int StartDebounceMs { get; set; } = 2000;
     public int StopDebounceMs { get; set; } = 3500;
     public string PythonExecutable { get; set; } = "python";
-    public string[] TargetProcessNames { get; set; } = new[]
-    {
-        "WeChat",
-        "Weixin",
-        "WeChatAppEx"
-    };
+
+    /// <summary>
+    /// Built-in app profile IDs explicitly disabled by the user (all built-in apps are enabled by default).
+    /// </summary>
+    public List<string> DisabledAppIds { get; set; } = new();
+
+    /// <summary>
+    /// Optional extra user-defined process names (e.g., ["MyMeetingApp"]) to auto-record when they use the microphone.
+    /// </summary>
+    public List<string> CustomTargetProcessNames { get; set; } = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
@@ -29,6 +33,18 @@ public sealed class AppConfig
     };
 
     public static string ConfigPath => Path.Combine(AppContext.BaseDirectory, "config.json");
+
+    public bool IsAppEnabled(string appId)
+        => !DisabledAppIds.Any(id => string.Equals(id, appId, StringComparison.OrdinalIgnoreCase));
+
+    public void SetAppEnabled(string appId, bool enabled)
+    {
+        DisabledAppIds.RemoveAll(id => string.Equals(id, appId, StringComparison.OrdinalIgnoreCase));
+        if (!enabled)
+        {
+            DisabledAppIds.Add(appId);
+        }
+    }
 
     public static AppConfig Load()
     {
@@ -46,6 +62,8 @@ public sealed class AppConfig
                             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
                             "WeChatCallRecordings");
                     }
+                    cfg.DisabledAppIds ??= new List<string>();
+                    cfg.CustomTargetProcessNames ??= new List<string>();
                     return cfg;
                 }
             }

@@ -6,7 +6,8 @@ namespace WeChatCallRecorder;
 
 public sealed record RecordingJob(
     string WavPath,
-    string ContactName,
+    string AppDisplayName,
+    string SessionTitle,
     DateTime StartedAt,
     TimeSpan Duration);
 
@@ -78,13 +79,12 @@ public sealed class PostProcessor : IDisposable
         bool transcribed = false;
         string? errMsg = null;
 
-        // Predict final audio filename so the Markdown transcript links to it
         bool willConvert = _config.ConvertToM4a && IsCommandAvailable("ffmpeg");
         string expectedAudioFilename = willConvert
             ? Path.ChangeExtension(Path.GetFileName(job.WavPath), ".m4a")
             : Path.GetFileName(job.WavPath);
 
-        // 1. Run local ASR transcription on lossless stereo WAV (Left=我, Right=对方)
+        // 1. Run local ASR transcription on lossless stereo WAV (Left=我, Right=对方/参会者)
         if (_config.AutoTranscribe)
         {
             string? scriptPath = ResolveTranscriberScript();
@@ -161,8 +161,10 @@ public sealed class PostProcessor : IDisposable
         psi.ArgumentList.Add(job.WavPath);
         psi.ArgumentList.Add("--output");
         psi.ArgumentList.Add(outMdPath);
+        psi.ArgumentList.Add("--app");
+        psi.ArgumentList.Add(job.AppDisplayName);
         psi.ArgumentList.Add("--contact");
-        psi.ArgumentList.Add(job.ContactName);
+        psi.ArgumentList.Add(job.SessionTitle);
         psi.ArgumentList.Add("--started-at");
         psi.ArgumentList.Add(job.StartedAt.ToString("yyyy-MM-dd HH:mm:ss"));
         psi.ArgumentList.Add("--audio-link");
@@ -184,7 +186,7 @@ public sealed class PostProcessor : IDisposable
             proc.BeginOutputReadLine();
             proc.BeginErrorReadLine();
 
-            if (!proc.WaitForExit((int)TimeSpan.FromMinutes(20).TotalMilliseconds))
+            if (!proc.WaitForExit((int)TimeSpan.FromMinutes(30).TotalMilliseconds))
             {
                 try { proc.Kill(entireProcessTree: true); } catch { }
                 return (false, "转录超时");
@@ -227,7 +229,7 @@ public sealed class PostProcessor : IDisposable
             using var proc = Process.Start(psi);
             if (proc == null) return false;
             proc.StandardError.ReadToEnd();
-            proc.WaitForExit(120_000);
+            proc.WaitForExit(180_000);
             return proc.ExitCode == 0 && File.Exists(m4aPath) && new FileInfo(m4aPath).Length > 0;
         }
         catch (Exception ex)

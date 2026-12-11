@@ -14,6 +14,8 @@ public sealed class TrayApplicationContext : ApplicationContext
 
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _manualToggleItem;
+    private readonly ToolStripMenuItem _appsSubMenu;
+    private readonly Dictionary<string, ToolStripMenuItem> _appMenuItems = new(StringComparer.OrdinalIgnoreCase);
     private readonly ToolStripMenuItem _autoTranscribeItem;
     private readonly ToolStripMenuItem _processLoopbackItem;
     private readonly ToolStripMenuItem _convertM4aItem;
@@ -26,10 +28,13 @@ public sealed class TrayApplicationContext : ApplicationContext
     private DualChannelRecorder? _activeRecorder;
     private bool _isManualRecording;
     private bool _isTranscribing;
-    private string _currentContact = "微信通话";
+    private string _activeAppId = string.Empty;
+    private string _currentAppDisplayName = "通话录音";
+    private string _currentSessionTitle = "通话录音";
     private DateTime _recordingStartedAt;
 
     private DateTime? _callSignalFirstSeen;
+    private string? _pendingAppId;
     private DateTime? _callSignalLostAt;
 
     private string? _lastNotificationTargetPath;
@@ -43,20 +48,21 @@ public sealed class TrayApplicationContext : ApplicationContext
 
         Directory.CreateDirectory(_config.OutputDirectory);
 
-        // Sync Windows auto-start registry on startup if enabled in config
         if (_config.AutoStartOnBoot && !AutoStartManager.IsEnabled())
         {
             AutoStartManager.SetEnabled(true);
         }
 
-        _idleIcon = CreateStatusIcon(Color.FromArgb(7, 193, 96));         // WeChat green
-        _recordingIcon = CreateStatusIcon(Color.FromArgb(230, 57, 70));   // Recording red
-        _transcribingIcon = CreateStatusIcon(Color.FromArgb(33, 150, 243)); // Transcribing blue
+        _idleIcon = CreateStatusIcon(Color.FromArgb(7, 193, 96));           // Green: idle
+        _recordingIcon = CreateStatusIcon(Color.FromArgb(230, 57, 70));     // Red: recording
+        _transcribingIcon = CreateStatusIcon(Color.FromArgb(33, 150, 243)); // Blue: transcribing
 
-        _statusItem = new ToolStripMenuItem("状态：待机中（自动监听微信通话）") { Enabled = false };
+        _statusItem = new ToolStripMenuItem("状态：待机中（监听通话与会议软件）") { Enabled = false };
         _manualToggleItem = new ToolStripMenuItem("手动开始测试录音", null, (_, _) => ToggleManualRecording());
 
-        _autoTranscribeItem = new ToolStripMenuItem("通话后自动本地转录 (SenseVoice)")
+        _appsSubMenu = BuildAppsSubMenu();
+
+        _autoTranscribeItem = new ToolStripMenuItem("结束后自动本地转录 (SenseVoice)")
         {
             Checked = _config.AutoTranscribe,
             CheckOnClick = true
@@ -67,7 +73,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _config.Save();
         };
 
-        _processLoopbackItem = new ToolStripMenuItem("仅录微信进程声音（隔离其他软件杂音）")
+        _processLoopbackItem = new ToolStripMenuItem("仅录目标软件声音（隔离其他软件杂音）")
         {
             Checked = _config.UseProcessLoopback,
             CheckOnClick = true
@@ -111,6 +117,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(_manualToggleItem);
         menu.Items.Add(new ToolStripMenuItem("打开录音文件夹", null, (_, _) => OpenPath(_config.OutputDirectory)));
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(_appsSubMenu);
         menu.Items.Add(_autoTranscribeItem);
         menu.Items.Add(_processLoopbackItem);
         menu.Items.Add(_convertM4aItem);
@@ -122,7 +129,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _trayIcon = new NotifyIcon
         {
             Icon = _idleIcon,
-            Text = "微信通话自动录音 - 待机中",
+            Text = "通话与会议自动录音 - 待机中",
             ContextMenuStrip = menu,
             Visible = true
         };
@@ -138,13 +145,81 @@ public sealed class TrayApplicationContext : ApplicationContext
         _pollTimer.Tick += OnPollTick;
         _pollTimer.Start();
 
-        Logger.Info($"WeChatCallRecorder started. Output={_config.OutputDirectory}, AutoTranscribe={_config.AutoTranscribe}, ProcessLoopback={_config.UseProcessLoopback}");
+        int enabledCount = AppProfiles.All.Count(p => _config.IsAppEnabled(p.Id));
+        Logger.Info($"WeChatCallRecorder started. Apps={enabledCount}/{AppProfiles.All.Count}, Output={_config.OutputDirectory}, AutoTranscribe={_config.AutoTranscribe}, ProcessLoopback={_config.UseProcessLoopback}");
 
         ShowToast(
-            "微信通话自动录音已就绪",
-            "正在后台静默监听微信语音/视频通话，通话接通时将自动开始录音。",
+            "通话与会议自动录音已就绪",
+            $"正在后台静默监听 {enabledCount} 款国内外通话与会议软件（微信/腾讯会议/飞书/钉钉/Zoom/Teams 等）。",
             ToolTipIcon.Info,
             _config.OutputDirectory);
+    }
+
+    private ToolStripMenuItem BuildAppsSubMenu()
+    {
+        var sub = new ToolStripMenuItem();
+
+        var enableAll = new ToolStripMenuItem("全部开启", null, (_, _) =>
+        {
+            foreach (var p in AppProfiles.All)
+            {
+                _config.SetAppEnabled(p.Id, true);
+                if (_appMenuItems.TryGetValue(p.Id, out var item)) item.Checked = true;
+            }
+            _config.Save();
+            UpdateAppsSubMenuTitle(sub);
+        });
+
+        var wechatOnly = new ToolStripMenuItem("仅监听微信", null, (_, _) =>
+        {
+            foreach (var p in AppProfiles.All)
+            {
+                bool on = p.Id == "wechat";
+                _config.SetAppEnabled(p.Id, on);
+                if (_appMenuItems.TryGetValue(p.Id, out var item)) item.Checked = on;
+            }
+            _config.Save();
+            UpdateAppsSubMenuTitle(sub);
+        });
+
+        sub.DropDownItems.Add(enableAll);
+        sub.DropDownItems.Add(wechatOnly);
+
+        AddCategoryGroup(sub, AppProfiles.CategoryDomestic);
+        AddCategoryGroup(sub, AppProfiles.CategoryInternational);
+
+        UpdateAppsSubMenuTitle(sub);
+        return sub;
+    }
+
+    private void AddCategoryGroup(ToolStripMenuItem sub, string category)
+    {
+        sub.DropDownItems.Add(new ToolStripSeparator());
+        sub.DropDownItems.Add(new ToolStripMenuItem($"── {category} ──") { Enabled = false });
+
+        foreach (var profile in AppProfiles.All.Where(p => p.Category == category))
+        {
+            var item = new ToolStripMenuItem(profile.MenuLabel)
+            {
+                Checked = _config.IsAppEnabled(profile.Id),
+                CheckOnClick = true
+            };
+            var capturedId = profile.Id;
+            item.Click += (_, _) =>
+            {
+                _config.SetAppEnabled(capturedId, item.Checked);
+                _config.Save();
+                UpdateAppsSubMenuTitle(sub);
+            };
+            _appMenuItems[profile.Id] = item;
+            sub.DropDownItems.Add(item);
+        }
+    }
+
+    private void UpdateAppsSubMenuTitle(ToolStripMenuItem sub)
+    {
+        int enabledCount = AppProfiles.All.Count(p => _config.IsAppEnabled(p.Id));
+        sub.Text = $"自动监听软件 ({enabledCount}/{AppProfiles.All.Count})";
     }
 
     private void OnPollTick(object? sender, EventArgs e)
@@ -155,10 +230,10 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (_isManualRecording) return;
         }
 
-        WeChatCallSnapshot snap;
+        CallDetectionSnapshot snap;
         try
         {
-            snap = _detector.Probe();
+            snap = _detector.Probe(_activeRecorder != null ? _activeAppId : null);
         }
         catch (Exception ex)
         {
@@ -166,22 +241,26 @@ public sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
-        // Start signal: WeChat actively opened a Microphone Capture session (means call actually connected, skips ringtone!)
-        bool startActive = snap.HasActiveMicSession;
-
-        // Continue signal: keep recording while WeChat uses Mic OR (call window open AND WeChat audio render active, e.g. user muted mic in-app)
-        bool continueActive = snap.HasActiveMicSession || (snap.HasCallWindow && snap.HasActiveRenderSession);
-
         DateTime now = DateTime.UtcNow;
 
         if (_activeRecorder == null)
         {
-            if (startActive)
+            if (snap.ShouldStart)
             {
-                _callSignalFirstSeen ??= now;
+                if (_pendingAppId != snap.AppId)
+                {
+                    _pendingAppId = snap.AppId;
+                    _callSignalFirstSeen = now;
+                }
+                else
+                {
+                    _callSignalFirstSeen ??= now;
+                }
+
                 if ((now - _callSignalFirstSeen.Value).TotalMilliseconds >= _config.StartDebounceMs)
                 {
                     _callSignalFirstSeen = null;
+                    _pendingAppId = null;
                     _callSignalLostAt = null;
                     StartRecording(snap, isManual: false);
                 }
@@ -189,17 +268,17 @@ public sealed class TrayApplicationContext : ApplicationContext
             else
             {
                 _callSignalFirstSeen = null;
+                _pendingAppId = null;
             }
         }
         else if (!_isManualRecording)
         {
-            if (continueActive)
+            bool sameAppContinuing = snap.ShouldContinue &&
+                string.Equals(snap.AppId, _activeAppId, StringComparison.OrdinalIgnoreCase);
+
+            if (sameAppContinuing)
             {
                 _callSignalLostAt = null;
-                if (!string.IsNullOrWhiteSpace(snap.ContactName) && _currentContact == "微信通话")
-                {
-                    _currentContact = SanitizeFilename(snap.ContactName);
-                }
             }
             else
             {
@@ -226,7 +305,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         }
     }
 
-    private void StartRecording(WeChatCallSnapshot snap, bool isManual)
+    private void StartRecording(CallDetectionSnapshot snap, bool isManual)
     {
         try
         {
@@ -234,11 +313,21 @@ public sealed class TrayApplicationContext : ApplicationContext
 
             _isManualRecording = isManual;
             _recordingStartedAt = DateTime.Now;
-            _currentContact = isManual
+            _activeAppId = isManual ? "manual" : snap.AppId;
+            _currentAppDisplayName = isManual
                 ? "手动测试"
-                : SanitizeFilename(string.IsNullOrWhiteSpace(snap.ContactName) ? "微信通话" : snap.ContactName);
+                : SanitizeFilename(string.IsNullOrWhiteSpace(snap.AppDisplayName) ? "通话录音" : snap.AppDisplayName);
 
-            string fileName = $"{_recordingStartedAt:yyyyMMdd_HHmmss}_{_currentContact}.wav";
+            string detail = !isManual && !string.IsNullOrWhiteSpace(snap.SessionDetail)
+                ? SanitizeFilename(snap.SessionDetail)
+                : string.Empty;
+
+            _currentSessionTitle = string.IsNullOrWhiteSpace(detail) ||
+                string.Equals(detail, _currentAppDisplayName, StringComparison.OrdinalIgnoreCase)
+                ? _currentAppDisplayName
+                : $"{_currentAppDisplayName}_{detail}";
+
+            string fileName = $"{_recordingStartedAt:yyyyMMdd_HHmmss}_{_currentSessionTitle}.wav";
             string wavPath = Path.Combine(_config.OutputDirectory, fileName);
 
             bool useProcessLoopback = _config.UseProcessLoopback && snap.TargetProcessId != 0;
@@ -255,12 +344,15 @@ public sealed class TrayApplicationContext : ApplicationContext
             _trayIcon.Icon = _recordingIcon;
             UpdateStatusText();
 
-            string modeDesc = useProcessLoopback ? "仅录微信进程 + 麦克风" : "系统声音 + 麦克风";
-            Logger.Info($"Recording started ({(isManual ? "Manual" : "Auto")}): {wavPath} | PID={snap.TargetProcessId} | {modeDesc}");
+            string triggerMode = isManual
+                ? "手动"
+                : (snap.HasActiveMicSession ? "麦克风触发" : "会议旁听触发");
+            string captureMode = useProcessLoopback ? $"仅录 {_currentAppDisplayName} 进程 + 麦克风" : "系统声音 + 麦克风";
+            Logger.Info($"Recording started ({triggerMode}): {wavPath} | App={_activeAppId} | PID={snap.TargetProcessId} | {captureMode}");
 
             ShowToast(
-                isManual ? "测试录音已开始" : "微信通话自动录音已开始",
-                $"对象：{_currentContact}\n模式：{modeDesc}（左声道=自己，右声道=对方）",
+                isManual ? "测试录音已开始" : $"{_currentAppDisplayName}自动录音已开始",
+                $"标题：{_currentSessionTitle}\n模式：{captureMode}（左声道=我，右声道=对方）",
                 ToolTipIcon.Info,
                 _config.OutputDirectory);
         }
@@ -270,6 +362,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             _activeRecorder?.Dispose();
             _activeRecorder = null;
             _isManualRecording = false;
+            _activeAppId = string.Empty;
             ShowToast("启动录音失败", ex.Message, ToolTipIcon.Error, Logger.LogPath);
         }
     }
@@ -282,6 +375,7 @@ public sealed class TrayApplicationContext : ApplicationContext
         _activeRecorder = null;
         bool wasManual = _isManualRecording;
         _isManualRecording = false;
+        _activeAppId = string.Empty;
 
         TimeSpan duration = recorder.Stop();
         recorder.Dispose();
@@ -295,16 +389,21 @@ public sealed class TrayApplicationContext : ApplicationContext
         Logger.Info($"Recording stopped: {wavPath} | Duration={durText}");
 
         string suffix = _config.AutoTranscribe
-            ? "后台正在使用本地模型自动生成文字稿，完成后将再次提示。"
+            ? "后台正在使用本地 SenseVoice 模型自动生成文字稿，完成后将再次提示。"
             : "点击此处打开录音文件夹。";
 
         ShowToast(
-            wasManual ? "测试录音已完成" : "微信通话录音已完成",
-            $"对象：{_currentContact} | 时长：{durText}\n{suffix}",
+            wasManual ? "测试录音已完成" : $"{_currentAppDisplayName}录音已完成",
+            $"对象：{_currentSessionTitle} | 时长：{durText}\n{suffix}",
             ToolTipIcon.Info,
             _config.OutputDirectory);
 
-        _postProcessor.Enqueue(new RecordingJob(wavPath, _currentContact, _recordingStartedAt, duration));
+        _postProcessor.Enqueue(new RecordingJob(
+            wavPath,
+            _currentAppDisplayName,
+            _currentSessionTitle,
+            _recordingStartedAt,
+            duration));
     }
 
     private void OnTranscribingBusyChanged(bool busy)
@@ -327,7 +426,7 @@ public sealed class TrayApplicationContext : ApplicationContext
             if (result.Transcribed && !string.IsNullOrWhiteSpace(result.TranscriptPath))
             {
                 ShowToast(
-                    "通话文字稿已生成（本地离线）",
+                    "文字稿已生成（本地离线）",
                     $"文件：{Path.GetFileName(result.TranscriptPath)}\n点击此处直接查看对话记录。",
                     ToolTipIcon.Info,
                     result.TranscriptPath);
@@ -351,18 +450,18 @@ public sealed class TrayApplicationContext : ApplicationContext
         if (_activeRecorder != null)
         {
             string elapsed = FormatDuration(_activeRecorder.Elapsed);
-            status = $"状态：正在录音 ({_currentContact} {elapsed})";
-            trayTip = $"正在录音: {_currentContact} ({elapsed})";
+            status = $"状态：正在录音 ({_currentSessionTitle} {elapsed})";
+            trayTip = $"正在录音: {_currentAppDisplayName} ({elapsed})";
         }
         else if (_isTranscribing)
         {
             status = "状态：待机中（后台正在本地转录...）";
-            trayTip = "微信通话自动录音 - 后台转录中";
+            trayTip = "通话与会议自动录音 - 后台转录中";
         }
         else
         {
-            status = "状态：待机中（自动监听微信通话）";
-            trayTip = "微信通话自动录音 - 待机中";
+            status = "状态：待机中（监听通话与会议软件）";
+            trayTip = "通话与会议自动录音 - 待机中";
         }
 
         _statusItem.Text = status;
@@ -389,7 +488,7 @@ public sealed class TrayApplicationContext : ApplicationContext
     {
         var invalid = Path.GetInvalidFileNameChars();
         var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim();
-        return string.IsNullOrWhiteSpace(cleaned) ? "微信通话" : cleaned;
+        return string.IsNullOrWhiteSpace(cleaned) ? "通话录音" : cleaned;
     }
 
     private static string TrimForToast(string text)
@@ -431,7 +530,6 @@ public sealed class TrayApplicationContext : ApplicationContext
         using (var white = new SolidBrush(Color.White))
         using (var pen = new Pen(Color.White, 2.4f))
         {
-            // Minimalist microphone glyph
             g.FillRectangle(white, 13, 8, 6, 10);
             g.FillEllipse(white, 13, 6, 6, 6);
             g.FillEllipse(white, 13, 14, 6, 6);

@@ -234,6 +234,7 @@ def fmt_ts(sec: float) -> str:
 
 def write_markdown(
     out_path: Path,
+    app_name: str,
     contact: str,
     started_at: str,
     duration_sec: float,
@@ -241,11 +242,13 @@ def write_markdown(
     utterances: List[Utterance],
     elapsed_sec: float,
 ) -> None:
+    title = contact if (contact and contact != app_name) else app_name
     lines = [
-        f"# 微信通话记录 - {contact}",
+        f"# {title} - 录音文字稿",
         "",
-        f"- **通话时间**：{started_at}",
-        f"- **通话时长**：{fmt_ts(duration_sec)}",
+        f"- **来源软件**：{app_name}",
+        f"- **开始时间**：{started_at}",
+        f"- **录音时长**：{fmt_ts(duration_sec)}",
         f"- **录音文件**：[{audio_link}](./{audio_link})",
         f"- **本地模型**：SenseVoice-Small (int8, 离线转录耗时 {elapsed_sec:.1f}s)",
         "",
@@ -264,10 +267,11 @@ def write_markdown(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Local dual-channel WeChat call transcriber (SenseVoice)")
+    parser = argparse.ArgumentParser(description="Local dual-channel call & meeting transcriber (SenseVoice)")
     parser.add_argument("wav_path", nargs="?", help="Input stereo WAV file (Left=Me, Right=Remote)")
     parser.add_argument("--output", help="Output Markdown path")
-    parser.add_argument("--contact", default="微信通话", help="Contact name")
+    parser.add_argument("--app", default="微信通话", help="Source app display name")
+    parser.add_argument("--contact", default="通话录音", help="Contact or meeting title")
     parser.add_argument("--started-at", default="", help="Call start timestamp string")
     parser.add_argument("--audio-link", default="", help="Relative audio filename for markdown link")
     parser.add_argument("--setup", action="store_true", help="Download local models and exit")
@@ -295,7 +299,13 @@ def main() -> int:
     out_path = Path(args.output) if args.output else wav_path.with_suffix(".md")
     audio_link = args.audio_link or wav_path.name
     started_at = args.started_at or time.strftime("%Y-%m-%d %H:%M:%S")
-    remote_label = "对方" if args.contact in ("微信通话", "手动测试", "") else args.contact
+    is_meeting = any(k in args.app for k in ("会议", "Zoom", "Teams", "Webex", "Discord", "Slack", "Meet"))
+    remote_label = "参会者" if is_meeting else "对方"
+    if args.contact and args.contact not in (args.app, "微信通话", "通话录音", "手动测试") and "_" in args.contact:
+        # e.g. "微信通话_张三" -> if 1v1 call, use "张三"
+        suffix = args.contact.split("_", 1)[1].strip()
+        if suffix and not is_meeting:
+            remote_label = suffix
 
     t0 = time.perf_counter()
     left_16k, right_16k, duration_sec = load_stereo_wav_16k(wav_path)
@@ -317,7 +327,7 @@ def main() -> int:
     merged = merge_utterances(left_utts + right_utts)
 
     elapsed = time.perf_counter() - t0
-    write_markdown(out_path, args.contact, started_at, duration_sec, audio_link, merged, elapsed)
+    write_markdown(out_path, args.app, args.contact, started_at, duration_sec, audio_link, merged, elapsed)
     print(f"OK: {out_path} ({len(merged)} segments in {elapsed:.2f}s)", flush=True)
     return 0
 
